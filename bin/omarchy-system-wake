@@ -8,3 +8,4 @@
 omarchy-brightness-display on
 omarchy-brightness-keyboard restore
 omarchy-hyprland-monitor-clamshell >/dev/null 2>&1 || true
+omarchy-toggle-nightlight --reapply >/dev/null 2>&1 || true

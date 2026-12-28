@@ -21,9 +21,12 @@ trap 'rm -rf "$TMPDIR"' EXIT
 mkdir -p "$TMPDIR/bin"
 STATE="$TMPDIR/hyprsunset-temp"
 SHELL_LOG="$TMPDIR/omarchy-shell-log"
+HYPRCTL_LOG="$TMPDIR/hyprctl-log"
 
 cat >"$TMPDIR/bin/hyprctl" <<'SH'
 #!/bin/bash
+
+printf '%s\n' "$*" >>"$HYPRCTL_LOG"
 
 if [[ ${1:-} == "hyprsunset" && ${2:-} == "temperature" ]]; then
   if [[ -n ${3:-} ]]; then
@@ -58,6 +61,7 @@ chmod +x "$TMPDIR/bin/hyprctl" "$TMPDIR/bin/pgrep" "$TMPDIR/bin/omarchy-shell"
 nightlight_cli() {
   PATH="$TMPDIR/bin:$ROOT/bin:$PATH" \
   HYPRSUNSET_STATE="$STATE" \
+  HYPRCTL_LOG="$HYPRCTL_LOG" \
   OMARCHY_SHELL_LOG="$SHELL_LOG" \
     "$ROOT/bin/omarchy-toggle-nightlight" "$@"
 }
@@ -78,6 +82,40 @@ pass "nightlight status reports identity temperature as disabled"
 
 [[ $(nightlight_status 6500 | jq -r .enabled) == "false" ]] || fail "nightlight status reports daylight temperature as disabled"
 pass "nightlight status reports daylight temperature as disabled"
+
+# DPMS off/on and suspend can drop the compositor's colour transform while
+# hyprsunset keeps its temperature. Re-applying pushes T+1 then T so the
+# transform is committed again.
+reapply_from() {
+  printf '%s\n' "$1" >"$STATE"
+  : >"$SHELL_LOG"
+  : >"$HYPRCTL_LOG"
+  nightlight_cli --reapply
+}
+
+reapply_from 4000
+[[ $(<"$STATE") == 4000 ]] || fail "nightlight reapply keeps the temperature it found"
+writes=$(grep -E '^hyprsunset temperature [0-9]+$' "$HYPRCTL_LOG")
+[[ $(grep -c . <<<"$writes") == 2 ]] ||
+  fail "nightlight reapply pushes a temperature twice to re-commit the transform" "writes: $writes"
+[[ $(sed -n '1p' <<<"$writes") == "hyprsunset temperature 4001" ]] ||
+  fail "nightlight reapply nudges the temperature first" "writes: $writes"
+[[ $(sed -n '2p' <<<"$writes") == "hyprsunset temperature 4000" ]] ||
+  fail "nightlight reapply ends on the original temperature" "writes: $writes"
+[[ ! -s $SHELL_LOG ]] || fail "nightlight reapply does not notify the shell"
+pass "nightlight reapply re-commits an active night light temperature"
+
+reapply_from 6500
+[[ $(<"$STATE") == 6500 ]] || fail "nightlight reapply leaves daylight temperature unchanged"
+! grep -qE '^hyprsunset temperature [0-9]+$' "$HYPRCTL_LOG" ||
+  fail "nightlight reapply does not write when night light is off"
+pass "nightlight reapply leaves night light off alone"
+
+reapply_from 6000
+[[ $(<"$STATE") == 6000 ]] || fail "nightlight reapply leaves identity temperature unchanged"
+! grep -qE '^hyprsunset temperature [0-9]+$' "$HYPRCTL_LOG" ||
+  fail "nightlight reapply does not write at the identity threshold"
+pass "nightlight reapply leaves identity temperature alone"
 
 printf '6500\n' >"$STATE"
 : >"$SHELL_LOG"
@@ -145,13 +183,33 @@ toggle_from_daylight 100
 [[ $(<"$STATE") == 4000 && ! -e $BOOT_PENDING ]] || fail "a freshly started hyprsunset can't undo the toggle with its default"
 pass "a freshly started hyprsunset can't undo the toggle with its default"
 
+: >"$HYPRCTL_LOG"
+nightlight_cli --reapply
+[[ ! -s $HYPRCTL_LOG ]] || fail "nightlight reapply does nothing when hyprsunset is not running"
+pass "nightlight reapply does nothing when hyprsunset is not running"
+
+WAKE_LOG="$TMPDIR/wake-log"
+WAKE_BIN="$TMPDIR/wake-bin"
+mkdir -p "$WAKE_BIN"
+for cmd in omarchy-brightness-display omarchy-brightness-keyboard omarchy-hyprland-monitor-clamshell omarchy-toggle-nightlight; do
+  cat >"$WAKE_BIN/$cmd" <<SH
+#!/bin/bash
+printf '%s %s\n' "$cmd" "\$*" >>"$WAKE_LOG"
+SH
+  chmod +x "$WAKE_BIN/$cmd"
+done
+PATH="$WAKE_BIN:$PATH" "$ROOT/bin/omarchy-system-wake"
+grep -Fqx -- 'omarchy-toggle-nightlight --reapply' "$WAKE_LOG" ||
+  fail "omarchy-system-wake reapplies night light on wake" "$(<"$WAKE_LOG")"
+pass "omarchy-system-wake reapplies night light on wake"
+
 printf '6500\n' >"$STATE"
 : >"$SHELL_LOG"
 for help_arg in -h --help; do
   status=0
   nightlight_cli "$help_arg" >"$TMPDIR/out" 2>"$TMPDIR/err" || status=$?
   (( status == 0 )) || fail "nightlight $help_arg exits 0" "exit $status"
-  [[ $(<"$TMPDIR/out") == "Usage: omarchy-toggle-nightlight [--status]" ]] ||
+  [[ $(<"$TMPDIR/out") == "Usage: omarchy-toggle-nightlight [--status|--reapply]" ]] ||
     fail "nightlight $help_arg prints usage to stdout" "$(<"$TMPDIR/out")"
   [[ ! -s $TMPDIR/err ]] || fail "nightlight $help_arg writes nothing to stderr" "$(<"$TMPDIR/err")"
   [[ $(<"$STATE") == "6500" && ! -s $SHELL_LOG ]] ||
@@ -159,13 +217,13 @@ for help_arg in -h --help; do
 done
 pass "nightlight -h and --help print usage without changing state"
 
-for bad_args in "bogus" "--status bogus" "--help bogus"; do
+for bad_args in "bogus" "--status bogus" "--reapply bogus" "--help bogus"; do
   read -r -a args <<<"$bad_args"
   status=0
   nightlight_cli "${args[@]}" >"$TMPDIR/out" 2>"$TMPDIR/err" || status=$?
   (( status == 1 )) || fail "nightlight $bad_args exits 1" "exit $status"
   [[ ! -s $TMPDIR/out ]] || fail "nightlight $bad_args writes nothing to stdout" "$(<"$TMPDIR/out")"
-  [[ $(<"$TMPDIR/err") == "Usage: omarchy-toggle-nightlight [--status]" ]] ||
+  [[ $(<"$TMPDIR/err") == "Usage: omarchy-toggle-nightlight [--status|--reapply]" ]] ||
     fail "nightlight $bad_args prints usage to stderr" "$(<"$TMPDIR/err")"
   [[ $(<"$STATE") == "6500" && ! -s $SHELL_LOG ]] ||
     fail "nightlight $bad_args leaves state unchanged"
